@@ -1,8 +1,8 @@
 /**
- * pi-stall-watchdog
+ * stall-watchdog
  *
  * Detects a stalled LLM stream (request sent, but no streamed tokens for a
- * window) and recovers it. This catches what an HTTP idle timeout cannot:
+ * window) and recovers it. This catches what the HTTP idle timeout cannot:
  * providers keep the socket warm with SSE `ping` frames, so a warm-but-stalled
  * stream never trips a byte-level idle timeout. We watch pi-level
  * `message_update` events instead, which never include transport pings, so "no
@@ -10,10 +10,8 @@
  *
  * Recovery delegates to pi's auto-retry: `ctx.abort({ retryable: true })` ends
  * the stalled turn and regenerates it in place (governed by the `retry`
- * settings) without re-appending the user prompt. Retry count and backoff come
- * from `retry.maxRetries` / `retry.baseDelayMs`, not from here. On a pi build
- * without retryable-abort support the option is ignored: the stall is still
- * aborted, but you continue manually.
+ * settings) without re-appending the user prompt. So retry count and backoff
+ * come from `retry.maxRetries` / `retry.baseDelayMs`, not from here.
  *
  * Avoiding false-positive cascades: the only false-positive window is the gap to
  * the first token (once tokens flow, each one resets the timer). A legitimately
@@ -25,7 +23,9 @@
  *   - Stand-down: after `maxStallRetries` consecutive stalls the watchdog stops
  *     intervening for that request and lets it run to completion / the HTTP idle
  *     timeout. The watchdog must never be the reason a conversation permanently
- *     fails. The counter resets the moment any token streams.
+ *     fails. The escalation counter resets only when a turn actually completes
+ *     (not on a single token — a blip before another stall is not proof the
+ *     turn is healthy).
  *
  * State is per pi process; parallel chats run in separate processes and are
  * isolated by construction. The timer is cleared on session_shutdown so a
@@ -112,7 +112,7 @@ export function createStallWatchdog(options: StallWatchdogOptions = {}): (pi: Ex
 			stallCount++;
 			const nextWindow = Math.round(windowFor(stallCount) / 1000);
 			ctx.ui.notify(
-				`stall-watchdog: no output for ${waited}s, retry ${stallCount}/${maxStallRetries} (next window ${nextWindow}s)`,
+				`stall-watchdog: no new output for ${waited}s, retry ${stallCount}/${maxStallRetries} (next window ${nextWindow}s)`,
 				"warning",
 			);
 			// Delegate recovery to pi's retry loop: regenerate in place, no duplicate prompt.
@@ -124,11 +124,10 @@ export function createStallWatchdog(options: StallWatchdogOptions = {}): (pi: Ex
 			arm();
 		});
 
-		// Any streamed token (content or thinking) proves the model is alive: reset
-		// escalation and re-arm at the base window to also catch mid-stream stalls.
+		// A streamed token re-arms the window to catch a mid-stream stall, but does
+		// NOT reset escalation: a blip before another stall is not proof of health.
 		pi.on("message_update", (_event, ctx) => {
 			currentCtx = ctx;
-			stallCount = 0;
 			if (armed) {
 				arm();
 			}
@@ -140,8 +139,14 @@ export function createStallWatchdog(options: StallWatchdogOptions = {}): (pi: Ex
 			clearTimer();
 		});
 
-		pi.on("turn_end", (_event, ctx) => {
+		pi.on("turn_end", (event, ctx) => {
 			currentCtx = ctx;
+			// A turn that actually completed (not aborted/errored) is proof of life:
+			// reset escalation so the next stall starts from the base window again.
+			const message = event.message;
+			if (message.role === "assistant" && (message.stopReason === "stop" || message.stopReason === "toolUse")) {
+				stallCount = 0;
+			}
 			clearTimer();
 		});
 

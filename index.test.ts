@@ -113,20 +113,41 @@ describe("stall-watchdog", () => {
 		expect(calls.notify[calls.notify.length - 1]?.level).toBe("error");
 	});
 
-	it("resets the escalation window after a token streams", () => {
+	it("escalation persists across stalls even when a turn emits a token first", () => {
 		const { pi, fire } = makeFakePi();
 		const { ctx, calls } = makeFakeCtx();
 		createStallWatchdog(opts)(pi);
 
 		fire("turn_start", { turnIndex: 0 }, ctx);
-		vi.advanceTimersByTime(BASE);
+		vi.advanceTimersByTime(BASE); // stall 1 -> stallCount 1
 		expect(calls.abort).toHaveLength(1);
 
 		fire("turn_start", { turnIndex: 1 }, ctx);
-		fire("message_update", {}, ctx); // a token streamed: reset to base + re-arm
+		fire("message_update", {}, ctx); // a token blip, then silence
+		vi.advanceTimersByTime(BASE); // base passed, but the escalated window is 2*BASE
+		expect(calls.abort).toHaveLength(1); // a token blip must not reset escalation
+		vi.advanceTimersByTime(BASE); // total 2*BASE
+		expect(calls.abort).toHaveLength(2);
+	});
+
+	it("resets escalation after a turn completes successfully", () => {
+		const { pi, fire } = makeFakePi();
+		const { ctx, calls } = makeFakeCtx();
+		createStallWatchdog(opts)(pi);
+
+		fire("turn_start", { turnIndex: 0 }, ctx);
+		vi.advanceTimersByTime(BASE); // stall 1 -> stallCount 1
+		expect(calls.abort).toHaveLength(1);
+
+		// A turn completes successfully -> escalation resets to base.
+		fire("turn_start", { turnIndex: 1 }, ctx);
+		fire("message_update", {}, ctx);
+		fire("turn_end", { message: { role: "assistant", stopReason: "stop" } }, ctx);
+
+		fire("turn_start", { turnIndex: 2 }, ctx);
 		vi.advanceTimersByTime(BASE - 1);
 		expect(calls.abort).toHaveLength(1);
-		vi.advanceTimersByTime(1); // fired at BASE, proving the window reset
+		vi.advanceTimersByTime(1); // fired at the base window again
 		expect(calls.abort).toHaveLength(2);
 	});
 
@@ -161,7 +182,7 @@ describe("stall-watchdog", () => {
 		createStallWatchdog(opts)(pi);
 
 		fire("turn_start", { turnIndex: 0 }, ctx);
-		fire("turn_end", {}, ctx);
+		fire("turn_end", { message: { role: "assistant", stopReason: "aborted" } }, ctx);
 		fire("agent_end", { messages: [] }, ctx);
 		vi.advanceTimersByTime(BASE * 3);
 
